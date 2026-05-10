@@ -1,0 +1,218 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: falco-critical-rules
+  namespace: falco-system
+  labels:
+    app.kubernetes.io/name: falco
+    app.kubernetes.io/component: rules
+data:
+  critical-rules.yaml: |-
+    # ============================================================
+    # CRITICAL SECURITY RULES - Triggers PagerDuty
+    # ============================================================
+    
+    # List of known malicious/suspicious IPs (update regularly)
+    - list: known_malicious_ips
+      items: []
+    
+    # List of sensitive internal services
+    - list: sensitive_namespaces
+      items: [kube-system, falco-system, security-system, vault-system]
+    
+    # List of allowed outbound processes (baseline)
+    - list: expected_outbound_processes
+      items: [
+        curl, wget, apt, apt-get, yum, apk,
+        git, ssh, scp, sftp,
+        falco, falcosidekick,
+        coredns, kube-proxy
+      ]
+    
+    # Rule 1: Outbound connection to public IP from sensitive namespace
+    - rule: Outbound Connection from Sensitive Namespace
+      desc: >
+        Detect outbound connections from sensitive namespaces.
+        These should rarely need external connectivity.
+      condition: >
+        outbound and
+        container and
+        k8s.ns.name in (sensitive_namespaces) and
+        not (fd.ip in (rfc_1918_addresses)) and
+        not (proc.name in (expected_outbound_processes))
+      output: >
+        CRITICAL: Outbound connection from sensitive namespace
+        (proc.name=%proc.name, container.id=%container.id, 
+        container.name=%container.name, k8s.ns.name=%k8s.ns.name,
+        k8s.pod.name=%k8s.pod.name, fd.name=%fd.name, 
+        fd.ip=%fd.ip, fd.port=%fd.port, user.name=%user.name)
+      priority: CRITICAL
+      tags: [network, outbound, sensitive_namespace]
+    
+    # Rule 2: Privilege Escalation Detected
+    - rule: Privilege Escalation by Non-Root User
+      desc: >
+        Detect when a non-root user attempts privilege escalation.
+      condition: >
+        spawned_process and
+        container and
+        (user.uid != 0) and
+        (proc.name in (sudo, su, pkexec, doas) or
+         (proc.name = bash and proc.cmdline contains "sudo") or
+         proc.sname = root)
+      output: >
+        CRITICAL: Possible privilege escalation attempt
+        (user=%user.name uid=%user.uid container.id=%container.id
+        container.name=%container.name proc.name=%proc.name
+        proc.cmdline=%proc.cmdline k8s.pod.name=%k8s.pod.name
+        k8s.ns.name=%k8s.ns.name)
+      priority: CRITICAL
+      tags: [privilege_escalation, security]
+    
+    # Rule 3: Sensitive File Access
+    - rule: Sensitive File Access in Container
+      desc: >
+        Detect access to sensitive files (/etc/shadow, SSH keys, etc.)
+      condition: >
+        open_read and
+        container and
+        (fd.name contains "/etc/shadow" or
+         fd.name contains "/etc/sudoers" or
+         fd.name contains "/root/.ssh/" or
+         fd.name contains "/etc/kubernetes/pki/" or
+         fd.name contains "/var/run/secrets/kubernetes.io/serviceaccount")
+      output: >
+        CRITICAL: Sensitive file accessed in container
+        (user=%user.name proc.name=%proc.name fd.name=%fd.name
+        container.id=%container.id container.name=%container.name
+        k8s.pod.name=%k8s.pod.name k8s.ns.name=%k8s.ns.name)
+      priority: CRITICAL
+      tags: [file_access, sensitive_data, security]
+    
+    # Rule 4: Unauthorized Binary Execution
+    - rule: Unauthorized Binary Execution
+      desc: >
+        Detect execution of known hacking/scanning tools.
+      condition: >
+        spawned_process and
+        container and
+        (proc.name in (nmap, nc, netcat, ncat, tcpdump, 
+                       wireshark, tshark, masscan, zmap,
+                       metasploit, mimikatz, sqlmap))
+      output: >
+        CRITICAL: Unauthorized security tool executed
+        (proc.name=%proc.name proc.cmdline=%proc.cmdline
+        user=%user.name container.id=%container.id
+        container.name=%container.name k8s.pod.name=%k8s.pod.name
+        k8s.ns.name=%k8s.ns.name)
+      priority: CRITICAL
+      tags: [security_tool, unauthorized, security]
+    
+    # Rule 5: Reverse Shell Detection
+    - rule: Reverse Shell Attempt
+      desc: >
+        Detect potential reverse shell connections.
+      condition: >
+        spawned_process and
+        container and
+        ((proc.name = bash or proc.name = sh) and
+         (proc.cmdline contains "/dev/tcp/" or
+          proc.cmdline contains "nc -e" or
+          proc.cmdline contains "ncat -e" or
+          proc.cmdline contains "bash -i" or
+          proc.cmdline contains "sh -i"))
+      output: >
+        CRITICAL: Potential reverse shell detected
+        (proc.name=%proc.name proc.cmdline=%proc.cmdline
+        user=%user.name container.id=%container.id
+        container.name=%container.name k8s.pod.name=%k8s.pod.name
+        k8s.ns.name=%k8s.ns.name)
+      priority: CRITICAL
+      tags: [reverse_shell, backdoor, security]
+    
+    # Rule 6: Cryptomining Indicator
+    - rule: Cryptomining Activity
+      desc: >
+        Detect known cryptomining patterns.
+      condition: >
+        spawned_process and
+        container and
+        (proc.name in (xmrig, minerd, stratum, pool) or
+         proc.cmdline contains "stratum+tcp" or
+         proc.cmdline contains "stratum+ssl" or
+         proc.cmdline contains "--donate-level" or
+         proc.cmdline contains "xmrig")
+      output: >
+        CRITICAL: Potential cryptomining activity detected
+        (proc.name=%proc.name proc.cmdline=%proc.cmdline
+        user=%user.name container.id=%container.id
+        container.name=%container.name k8s.pod.name=%k8s.pod.name
+        k8s.ns.name=%k8s.ns.name)
+      priority: CRITICAL
+      tags: [cryptomining, malware, security]
+    
+    # ============================================================
+    # WARNING RULES - Slack notification only
+    # ============================================================
+    
+    # Rule 7: Terminal Shell in Production
+    - rule: Terminal Shell in Production
+      desc: >
+        Detect interactive shells in production containers.
+      condition: >
+        spawned_process and
+        container and
+        shell_procs and
+        proc.tty != 0 and
+        container.id != host and
+        k8s.ns.name in (production, default, apps-user)
+      output: >
+        WARNING: Interactive shell in production container
+        (user=%user.name shell=%proc.name parent=%proc.pname
+        cmdline=%proc.cmdline container.id=%container.id
+        container.name=%container.name k8s.pod.name=%k8s.pod.name
+        k8s.ns.name=%k8s.ns.name)
+      priority: WARNING
+      tags: [shell, interactive, production]
+    
+    # Rule 8: Write to System Binary Directory
+    - rule: Write to System Binary Directory
+      desc: >
+        Detect writes to /bin, /sbin, /usr/bin, etc.
+      condition: >
+        write and
+        container and
+        (fd.name startswith "/bin/" or
+         fd.name startswith "/sbin/" or
+         fd.name startswith "/usr/bin/" or
+         fd.name startswith "/usr/sbin/")
+      output: >
+        WARNING: System binary directory modified
+        (user=%user.name proc.name=%proc.name fd.name=%fd.name
+        container.id=%container.id container.name=%container.name
+        k8s.pod.name=%k8s.pod.name k8s.ns.name=%k8s.ns.name)
+      priority: WARNING
+      tags: [filesystem, system_modification]
+    
+    # ============================================================
+    # NOTICE RULES - Loki only (reduced noise)
+    # ============================================================
+    
+    # Override default rule with whitelist
+    - rule: Unexpected outbound connection
+      desc: >
+        Outbound connection from container (baseline monitoring).
+        Reduced priority due to high volume.
+      condition: >
+        (evt.type=connect or evt.type=sendto or evt.type=sendmsg) and
+        (fd.typechar='4' or fd.typechar='6') and
+        container.id != "host" and
+        not (proc.name in (expected_outbound_processes)) and
+        not (fd.ip in (rfc_1918_addresses, loopback_addresses))
+      output: >
+        NOTICE: Outbound connection from container
+        (proc.name=%proc.name, container.id=%container.id, 
+        container.name=%container.name, fd.name=%fd.name,
+        k8s.pod.name=%k8s.pod.name, k8s.ns.name=%k8s.ns.name)
+      priority: NOTICE
+      tags: [network, outbound, baseline]
